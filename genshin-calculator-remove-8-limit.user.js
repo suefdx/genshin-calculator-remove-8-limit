@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         原神养成计算器 - 解除8个角色选择上限
 // @namespace    https://act.mihoyo.com/
-// @version      1.4.0
-// @description  解除原神官方「养成计算器」最多只能选择 8 个角色的限制，可自由选择任意数量的角色；新增「选择全部」按钮与「导出计算结果」按钮
+// @version      1.5.0
+// @description  解除原神官方「养成计算器」最多只能选择 8 个角色的限制，可自由选择任意数量的角色；新增「选择全部」按钮与「导出计算结果」按钮；导出仅列出仍缺少的材料（按采集/怪物掉落/秘境分类）
 // @author       WorkBuddy
 // @match        https://act.mihoyo.com/ys/event/calculator/*
 // @run-at       document-start
@@ -38,8 +38,10 @@
    * - UI 修复：已选图标溢出遮挡"开始计算"按钮（注入 CSS 允许换行+滚动）
    * - 「选择全部」按钮：注入到角色选择底部栏，批量点击未选中的角色项
    *   （已选中项的头像带 gt-avatar-selected 类，自动跳过，避免弹出切换框）
-   * - 「导出计算结果」按钮：挂钩 XHR/fetch 抓取 /v1/avatar_cultivation/detail
+   * - 「导出计算结果」按钮：挂钩 XHR/fetch 抓取 /v3/batch_compute、/v2/compute
    *   响应，导出汇总+明细 CSV（UTF-8 BOM，Excel 可直接打开）
+   *   v1.5.0：只导出仍缺少的材料（lack_num > 0），已满足的材料不出现；
+   *   以全局汇总层的缺口为准过滤汇总与明细两层输出。
    */
 
   var TAG = '%c[解除8角色上限]';
@@ -630,7 +632,75 @@
     return fallbackLabel || SOURCE_LABELS.O;
   }
 
-  function pushMaterialRows(list, cat, owner, lines, srcDetailById) {
+  // 全局「仍缺材料」清单：只收 lack_num > 0 的材料。
+  // 关键：官方接口里分角色明细（items[].xxx_consume）的 lack_num 恒为 0，
+  //       那是各角色各自的消耗量而非缺口；真正的缺口只存在于全局汇总层
+  //       （overall_material_consume 分组的 consume 子行 / 顶层 overall_consume）。
+  //       因此必须用全局层判定「哪些材料还缺」，再拿去过滤明细行。
+  function collectNeedMap(detail, srcGroups, srcDetailById) {
+    var byId = {};
+    var byName = {};
+    var list = [];
+    var seen = {};
+    var total = 0; // 全局层材料条目总数（用于区分「全部已满足」与「响应结构异常」）
+
+    function add(r, label, srcDetail) {
+      if (!r || typeof r !== 'object') return;
+      total++;
+      var lack = groupLack(r);
+      if (!(lack > 0)) return; // 已满足的材料：不进清单
+      var name = r.name || 'ID ' + (r.id != null ? r.id : '?');
+      var key = r.id != null ? 'i' + r.id : 'n' + name;
+      if (seen[key]) return; // 同一材料可能同时出现在多个列表，去重
+      seen[key] = 1;
+      var item = {
+        id: r.id,
+        name: name,
+        num: groupNum(r),
+        lack: lack,
+        label: label || classifyMaterial(r),
+        srcDetail: srcDetail || (r.id != null ? srcDetailById[r.id] : '') || '',
+      };
+      if (r.id != null) byId[r.id] = item;
+      byName[name] = item;
+      list.push(item);
+    }
+
+    // 只取「全局汇总层」的单一权威视图，绝不混入分角色条目：
+    //   - overall_material_consume 的分组 consume 子行（自带 material_source，优先）
+    //   - 顶层 overall_consume（没有分组时的兜底）
+    // 注意 single_role_result[0] 是嵌套的完整结果（内部还有 overall_consume），
+    // items[].xxx_consume 的 lack_num 恒为 0，两者都不能参与缺口判定。
+    var globalRows = [];
+    srcGroups.forEach(function (g) {
+      if (!g || typeof g !== 'object' || !isSourceGroup(g)) return;
+      (g.consume || []).forEach(function (r) {
+        globalRows.push({ r: r, label: classifyRow(r, groupSrcToLabel(g)), srcDetail: groupSourceDetail(g) });
+      });
+    });
+    if (!globalRows.length && Array.isArray(detail.overall_consume)) {
+      detail.overall_consume.forEach(function (r) {
+        globalRows.push({ r: r, label: null, srcDetail: '' });
+      });
+    }
+    globalRows.forEach(function (e) {
+      add(e.r, e.label, e.srcDetail);
+    });
+    return { byId: byId, byName: byName, list: list, total: total };
+  }
+
+  // 明细行 → 全局缺口条目（按 id 优先，名称兜底）
+  function needOf(needMap, r) {
+    if (!needMap || !r || typeof r !== 'object') return null;
+    if (r.id != null && needMap.byId[r.id]) return needMap.byId[r.id];
+    var name =
+      r.name ||
+      (Array.isArray(r.consume) && r.consume[0] && r.consume[0].name) ||
+      '';
+    return name ? needMap.byName[name] : null;
+  }
+
+  function pushMaterialRows(list, cat, owner, lines, srcDetailById, needMap) {
     if (!Array.isArray(list)) return;
     list.forEach(function (m) {
       if (!m || typeof m !== 'object') return;
@@ -640,17 +710,23 @@
         var gLabel = groupSrcToLabel(m);
         (m.consume || []).forEach(function (r) {
           if (!r || typeof r !== 'object') return;
+          var need = needOf(needMap, r);
+          if (needMap && !need) return; // 已满足 → 不显示
           if (srcDetail && r.id != null && srcDetailById && !srcDetailById[r.id]) {
             srcDetailById[r.id] = srcDetail;
           }
           var name = r.name || 'ID ' + (r.id != null ? r.id : '?');
           var label = classifyRow(r, gLabel);
           lines.push(
-            [label, cat, owner, name, srcDetail, groupNum(r), groupLack(r)].map(csvCell).join(',')
+            [label, cat, owner, name, srcDetail, groupNum(r), need ? need.lack : groupLack(r)]
+              .map(csvCell)
+              .join(',')
           );
         });
         return;
       }
+      var need = needOf(needMap, m);
+      if (needMap && !need) return; // 已满足 → 不显示
       var grouped = Array.isArray(m.consume) && m.consume.length > 0;
       var name =
         m.name ||
@@ -658,7 +734,11 @@
         'ID ' + (m.id != null ? m.id : '?');
       var src = sourceLabel(m);
       var detail = srcDetailById && m.id != null ? srcDetailById[m.id] || '' : '';
-      lines.push([src, cat, owner, name, detail, groupNum(m), groupLack(m)].map(csvCell).join(','));
+      lines.push(
+        [src, cat, owner, name, detail, groupNum(m), need ? need.lack : groupLack(m)]
+          .map(csvCell)
+          .join(',')
+      );
     });
   }
 
@@ -754,11 +834,9 @@
   function buildCSV(detail) {
     var lines = ['来源分类,养成分类,对象,材料,来源说明,需要数量,缺少数量'];
 
-    // 0) 解析"材料汇总"来源分组（overall_material_consume：按养成类型分键的对象或数组均可）
-    //    分组带 material_source / monster / map_url，材料在 consume 子行里
+    // 0) 解析"材料汇总"来源分组 + 构建「材料 → 来源说明」映射
     var srcDetailById = {};
     var srcGroups = normalizeMaterialList(detail.overall_material_consume) || [];
-    // 提前构建 材料→来源说明 映射（供分角色明细行使用）
     srcGroups.forEach(function (g) {
       if (!g || typeof g !== 'object' || !isSourceGroup(g)) return;
       var srcDetail = groupSourceDetail(g);
@@ -768,8 +846,16 @@
       });
     });
 
-    // 1) 汇总：只从单一权威来源聚合，避免重复累加。
-    //    优先级：来源分组 > 分角色各自列表求和 > 顶层扁平列表
+    // 1) 全局「仍缺材料」清单（唯一权威口径）
+    //    total===0 表示响应结构异常（拿不到全局层缺口），此时关闭过滤，避免误导出空表
+    var needMap = collectNeedMap(detail, srcGroups, srcDetailById);
+    var filterOn = needMap.total > 0;
+    var filter = filterOn ? needMap : null;
+    if (filterOn) {
+      console.info(TAG, TAG_CSS, '仍缺材料', needMap.list.length, '/', needMap.total, '项');
+    }
+
+    // 2) 汇总：沿用原有聚合逻辑（按材料合计需要/缺少），但只输出仍缺少的材料
     var agg = {};
     if (srcGroups.length) {
       srcGroups.forEach(function (g) {
@@ -792,7 +878,9 @@
       );
     }
 
-    // 2) 明细：分角色/武器（items / single_role_result，扁平材料行）
+    // 3) 明细：分角色/武器（items / single_role_result）
+    //    needMap 过滤掉已满足的材料；「缺少数量」列回填该材料的全局缺口
+    //    （分角色明细自身的 lack_num 恒为 0，不是缺口）
     var ownerItems = [].concat(detail.items || [], detail.single_role_result || []);
     ownerItems.forEach(function (item, gi) {
       if (!item || typeof item !== 'object') return;
@@ -802,15 +890,14 @@
         ['avatar_skill_consume', '角色天赋'],
         ['weapon_consume', '武器消耗'],
         ['reliquary_consume', '圣遗物消耗'],
-        ['available_material', '可用库存'],
       ].forEach(function (sec) {
         if (Array.isArray(item[sec[0]])) {
-          pushMaterialRows(item[sec[0]], sec[1], owner, lines, srcDetailById);
+          pushMaterialRows(item[sec[0]], sec[1], owner, lines, srcDetailById, filter);
         }
       });
     });
 
-    // 3) 兜底：没有分角色明细（单角色计算等场景）时，导出顶层列表
+    // 4) 兜底：没有分角色明细（单角色计算等场景）时，导出顶层列表
     if (!ownerItems.length) {
       [
         ['avatar_consume', '角色升级'],
@@ -819,28 +906,42 @@
         ['reliquary_consume', '圣遗物消耗'],
       ].forEach(function (sec) {
         if (Array.isArray(detail[sec[0]])) {
-          pushMaterialRows(detail[sec[0]], sec[1], '全部', lines, srcDetailById);
+          pushMaterialRows(detail[sec[0]], sec[1], '全部', lines, srcDetailById, filter);
         }
       });
-      // 若来源分组未参与汇总（如旧格式数组），也补进明细
       if (srcGroups.length) {
-        pushMaterialRows(srcGroups, '材料汇总', '全部', lines, srcDetailById);
+        pushMaterialRows(srcGroups, '材料汇总', '全部', lines, srcDetailById, filter);
       }
     }
 
-    // 4) 汇总：按获取途径分类 → 材料 分组输出
-    var out = ['=== 汇总（按获取途径分类 + 材料合计） ==='];
+    // 5) 汇总区输出：按获取途径分类，仅列出仍缺少的材料（整类全满足则跳过该类）
+    var out = ['=== 汇总（按获取途径分类 · 仅列出仍缺少的材料） ==='];
+    var shown = 0;
     SOURCE_ORDER.forEach(function (src) {
       var byName = agg[src];
       if (!byName) return;
+      var rows = [];
+      Object.keys(byName).forEach(function (name) {
+        var a = byName[name];
+        if (filterOn && !(a.lack > 0)) return; // 已满足 → 不显示
+        rows.push([csvCell(name), a.num, a.lack].join(','));
+      });
+      if (!rows.length) return;
       out.push('--- ' + src + ' ---');
       out.push('材料,需要数量,缺少数量');
-      Object.keys(byName).forEach(function (name) {
-        out.push([csvCell(name), byName[name].num, byName[name].lack].join(','));
-      });
+      out = out.concat(rows);
+      shown += rows.length;
       out.push('');
     });
-    out.push('=== 明细 ===');
+    if (!shown) {
+      out.push(filterOn ? '（所有材料均已满足，无缺少材料）' : '（无可汇总的材料）');
+      out.push('');
+    }
+    out.push(
+      filterOn
+        ? '=== 明细（仅列出仍缺少的材料；缺少数量为该材料全局缺口） ==='
+        : '=== 明细 ==='
+    );
     out = out.concat(lines);
     return '\uFEFF' + out.join('\r\n');
   }
@@ -918,7 +1019,7 @@
     exportBtn.type = 'button';
     exportBtn.textContent = '导出计算结果';
     exportBtn.title =
-      '单击：导出素材汇总与明细 CSV；双击：导出原始数据 JSON（脚本提供）';
+      '单击：导出仍缺少的材料（汇总+明细 CSV）；双击：导出原始数据 JSON（脚本提供）';
     exportBtn.style.cssText =
       'position:fixed;right:24px;bottom:96px;z-index:2147483000;display:none;' +
       'align-items:center;padding:10px 18px;border-radius:8px;border:1px solid #d3bc8e;' +
@@ -955,5 +1056,5 @@
     ensureButtons();
   });
 
-  console.info(TAG, TAG_CSS, 'v1.4.0 已启动：解除8角色上限 + 选择全部 + 导出计算结果（按获取途径分类）');
+  console.info(TAG, TAG_CSS, 'v1.5.0 已启动：解除8角色上限 + 选择全部 + 导出计算结果（仅缺少材料·按获取途径分类）');
 })();
